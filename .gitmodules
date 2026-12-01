@@ -1,0 +1,3 @@
+[submodule "robomini_sim"]
+	path = robomini_sim
+	url = https://github.com/fspro7967/robomini_sim_2604.git
