@@ -82,7 +82,7 @@ def run_ros(det, args):
     from rclpy.qos import qos_profile_sensor_data
     from sensor_msgs.msg import Image
 
-    from rune_aim.ros_utils import image_to_bgr
+    from rune_aim.ros_utils import image_to_bgr, init_ros
 
     class Task1Node(Node):
         def __init__(self):
@@ -93,7 +93,7 @@ def run_ros(det, args):
         def on_image(self, msg):
             self.frame = image_to_bgr(msg)
 
-    rclpy.init()
+    init_ros()
     node = Task1Node()
     writer = None
     last_print = 0.0

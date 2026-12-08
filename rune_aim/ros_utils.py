@@ -23,3 +23,23 @@ def image_to_bgr(msg) -> np.ndarray:
 
 def stamp_to_sec(stamp) -> float:
     return float(stamp.sec) + float(stamp.nanosec) * 1e-9
+
+
+def init_ros():
+    """初始化 rclpy，并把 SIGINT/SIGTERM 统一转成 KeyboardInterrupt。
+
+    rclpy 自带的信号处理会在 Ctrl+C 时直接关掉 context，导致 spin_once 抛 RCLError、
+    视频文件来不及收尾；这里自己接管信号，保证 finally 里能正常释放 VideoWriter。
+    """
+    import signal
+
+    import rclpy
+    from rclpy.signals import SignalHandlerOptions
+
+    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+
+    def _raise(*_):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGINT, _raise)
+    signal.signal(signal.SIGTERM, _raise)
