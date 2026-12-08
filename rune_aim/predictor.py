@@ -107,6 +107,8 @@ class RuneTracker:
         self.target_since: Optional[float] = None
         self.model = MotionModel()
         self._last_sine_fit = -1e9
+        self._recent: deque = deque()    # (t, center)：不依赖轴心的静止判定
+        self.still = False
 
     # ------------------------------------------------------------ 输入
     def update(self, t: float, center: np.ndarray, normal: np.ndarray, axes: np.ndarray) -> None:
@@ -146,6 +148,13 @@ class RuneTracker:
         if new_target:
             self.target_id += 1
             self.target_since = t
+            self._recent.clear()
+        self._recent.append((t, center.copy()))
+        while self._recent and t - self._recent[0][0] > 0.4:
+            self._recent.popleft()
+        pts = np.array([c for _, c in self._recent])
+        self.still = (t - self._recent[0][0] >= 0.15 and
+                      float(np.max(np.linalg.norm(pts - pts.mean(axis=0), axis=1))) < 0.012)
         self.last_center = center.copy()
         self.last_t = t
 
@@ -309,9 +318,9 @@ class RuneTracker:
         """能否给出可靠预测。"""
         if self.model.kind == STATIC:
             return True
-        if self.hub is None:
-            return False
-        return self.model.kind in (CONSTANT, SINE) and self.model.span >= 0.2
+        if self.hub is not None and self.model.kind in (CONSTANT, SINE) and self.model.span >= 0.2:
+            return True
+        return self.still   # 轴心/模型尚未就绪时，只要靶静止就直接瞄准当前位置
 
     def predict_delta(self, t_now: float, t_future: float) -> float:
         if self.model.kind in (UNKNOWN, STATIC):
