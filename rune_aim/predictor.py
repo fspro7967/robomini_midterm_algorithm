@@ -78,11 +78,15 @@ class TrackerParams:
     vote_min_shift: float = 0.04     # 两次观测的靶心至少相距这么远才算"其他位置"
     hub_alpha: float = 0.05          # 轴心确定后的指数平滑系数
     history: float = 4.0             # ψ 历史窗口（s）
-    gap_reset: float = 0.6           # 超过这么久没看到靶就清空 ψ 历史
+    gap_reset: float = 1.5           # 超过这么久没看到靶就清空 ψ 历史
     static_omega: float = 0.08       # |ω| 小于它视为静止
     sine_min_span: float = 1.2       # 正弦拟合所需最短数据时长（s）
     sine_gain: float = 0.6           # 正弦残差 < 匀速残差 × 该值 才采用正弦模型
     local_span: float = 0.35         # 数据不足时的局部线性拟合窗口（s）
+    cp_window: float = 0.4           # 变点检测：局部斜率窗口（s）
+    cp_thresh: float = 0.3           # 变点检测：局部斜率与模型转速的偏差阈值（rad/s）
+    cp_frames: int = 4               # 变点检测：连续超阈值帧数
+    hub_reject_frames: int = 8       # 轴心自检：连续多少帧半径不符就作废
 
 
 class RuneTracker:
@@ -108,6 +112,10 @@ class RuneTracker:
         self.model = MotionModel()
         self._last_sine_fit = -1e9
         self._recent: deque = deque()    # (t, center)：不依赖轴心的静止判定
+        self._cp_count = 0
+        self.change_points = 0
+        self._bad_radius = 0
+        self.hub_rejects = 0
         self.still = False
 
     # ------------------------------------------------------------ 输入
@@ -127,11 +135,29 @@ class RuneTracker:
             rel = center - self.hub
             phi = math.atan2(float(rel @ self.v), float(rel @ self.u))
             r = math.hypot(float(rel @ self.u), float(rel @ self.v))
-            self.radius = 0.95 * self.radius + 0.05 * r if abs(r - config.RUNE_RADIUS) < 0.08 else self.radius
+            if abs(r - config.RUNE_RADIUS) < 0.05:
+                self.radius = 0.95 * self.radius + 0.05 * r
+                self._bad_radius = 0
+            else:
+                # 轴心自检：靶心到轴心的距离应恒为 0.35 m，连续不符说明轴心投错了 → 作废重投
+                self._bad_radius += 1
+                if self._bad_radius >= self.p.hub_reject_frames:
+                    self.hub = None
+                    self._votes.clear()
+                    self._reset_motion()
+                    self._bad_radius = 0
+                    self.hub_rejects += 1
+                    self.last_center = center.copy()
+                    self.last_t = t
+                    return
             if self.last_phi is None:
                 new_target = True
             else:
-                d, k = _wrap_sector(math.atan2(math.sin(phi - self.last_phi), math.cos(phi - self.last_phi)))
+                # 用模型预测的转角增量做展开基准：短暂丢靶（找靶、换靶）后也能接上，不必清空历史
+                pred = self.predict_delta(self.last_t, t) if self.model.kind in (CONSTANT, SINE) else 0.0
+                raw = math.atan2(math.sin(phi - self.last_phi), math.cos(phi - self.last_phi))
+                d, k = _wrap_sector(raw - pred)
+                d += pred
                 if k != 0:
                     new_target = True
                 self.psi += d
@@ -224,7 +250,39 @@ class RuneTracker:
             self.hub_support = int(best)
 
     # ------------------------------------------------------------ 拟合
+    def _check_change_point(self):
+        """变点检测：阶段切换（小↔大、静止↔转动）后，历史窗口里混着旧阶段的数据会把拟合带偏。
+
+        用最近 cp_window 秒的局部线性斜率（≈窗口中点的瞬时转速，噪声约 0.01 rad/s）与当前模型
+        在同一时刻的转速比较，连续 cp_frames 帧偏差 > cp_thresh 就丢弃更早的历史。
+        """
+        m = self.model
+        if m.kind not in (CONSTANT, SINE, STATIC) or m.span < 0.6:
+            self._cp_count = 0
+            return
+        t = np.fromiter(self.t_hist, float)
+        y = np.fromiter(self.psi_hist, float)
+        sel = t >= t[-1] - self.p.cp_window
+        if sel.sum() < 8:
+            return
+        tm = t[sel].mean()
+        slope = float(np.polyfit(t[sel] - tm, y[sel], 1)[0])
+        model_speed = 0.0 if m.kind == STATIC else m.speed(tm)
+        if abs(slope - model_speed) > self.p.cp_thresh:
+            self._cp_count += 1
+        else:
+            self._cp_count = 0
+        if self._cp_count >= self.p.cp_frames:
+            keep_from = t[-1] - self.p.cp_window
+            while self.t_hist and self.t_hist[0] < keep_from:
+                self.t_hist.popleft()
+                self.psi_hist.popleft()
+            self.model = MotionModel()
+            self._cp_count = 0
+            self.change_points += 1
+
     def _fit(self):
+        self._check_change_point()
         t_last = self.t_hist[-1]
         if self.model.kind == SINE and t_last - self._last_sine_fit < 0.1:
             return  # 正弦模型网格拟合较重：0.1 s 内复用（模型以绝对时间参数化，可直接外推）

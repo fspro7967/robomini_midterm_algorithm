@@ -89,6 +89,11 @@ class AutoAim(Node):
             self.D = np.array(msg.d, dtype=float)
 
     def on_gimbal(self, msg):
+        # 仿真的云台状态 20 Hz 更新、launcher_node 以 100 Hz 重复发布同一值：
+        # 只有数值变化时才记为一个新采样，采样时刻取"首次收到"的时间，避免把旧值当成新值
+        last = self.gimbal_hist[-1][1] if self.gimbal_hist else None
+        if last is not None and last.yaw == msg.yaw and last.pitch == msg.pitch:
+            return
         self.gimbal_hist.append((self.now(), msg))
 
     def now(self) -> float:
@@ -99,7 +104,7 @@ class AutoAim(Node):
         if not self.gimbal_hist:
             return None
         tg, g = min(self.gimbal_hist, key=lambda x: abs(x[0] - t))
-        dt = max(-0.05, min(0.05, t - tg))
+        dt = max(-0.06, min(0.06, t - tg))
         return g.yaw + g.yaw_vel * dt, g.pitch + g.pitch_vel * dt, g
 
     def send(self, mode, yaw, pitch, yaw_vel=0.0, pitch_vel=0.0):
@@ -134,7 +139,11 @@ class AutoAim(Node):
                 if last_px is not None:
                     pend.sort(key=lambda t: np.linalg.norm(t.center - np.array(last_px)))
             tgt = pend[0]
-            pose = solve_plate_pose(tgt.image_points, tgt.object_points, self.K, self.D)
+            self.last_seen = t_img
+            # 云台甩头（换靶时可达 3 rad/s）期间，图像与云台角之间几毫秒的时间差就会带来厘米级的
+            # 坐标误差，这样的观测会污染轴心投票和相位展开 → 直接丢弃，保持上一条指令即可
+            slewing = max(abs(gmsg.yaw_vel), abs(gmsg.pitch_vel)) > a.max_obs_rate
+            pose = None if slewing else solve_plate_pose(tgt.image_points, tgt.object_points, self.K, self.D)
             if pose is not None and pose.reproj_err < 3.0:
                 center_g = cam_point_to_gimbal(pose.tvec, yaw_img, pitch_img)
                 normal_g = cam_vector_to_gimbal(pose.normal_cam, yaw_img, pitch_img)
@@ -145,8 +154,7 @@ class AutoAim(Node):
                 if self.tracker.target_id != prev_id:
                     self.pending_frames = 0
                 self.pending_frames += 1
-                self.last_seen = t_img
-        if center_g is None:
+        if not pend:
             self.pending_frames = 0
 
         # ---------------- 决策
@@ -273,9 +281,12 @@ def main():
     ap.add_argument("--color", default="blue", choices=["blue", "red"])
     ap.add_argument("--topic", default="/camera/image_raw")
     ap.add_argument("--latency", type=float, default=0.02, help="指令下发到出球的额外延迟（s，仿真时间）")
-    ap.add_argument("--fire-tol", type=float, default=0.6, help="开火允许的云台角误差（度）")
+    ap.add_argument("--fire-tol", type=float, default=1.0,
+                    help="开火允许的云台角误差（度）；命中半径 0.1175 m @1.95 m ≈ 3.4°，留足余量")
     ap.add_argument("--recheck", type=float, default=0.15, help="同一靶两发之间等待结果的余量（s）")
     ap.add_argument("--lost-time", type=float, default=0.15, help="丢靶多久后回观察位（s）")
+    ap.add_argument("--max-obs-rate", type=float, default=1.0,
+                    help="云台角速度超过该值（rad/s）时不使用该帧观测")
     ap.add_argument("--yaw-bias", type=float, default=0.0, help="yaw 补偿（度）")
     ap.add_argument("--pitch-bias", type=float, default=0.0, help="pitch 补偿（度）")
     ap.add_argument("--no-fire", action="store_true", help="只跟踪不开火")

@@ -71,8 +71,35 @@ def test_big():
     assert np.percentile(errs, 95) < 0.03, np.percentile(errs, 95)
 
 
+def test_stage_change():
+    """小 → 大 → 小 切换：变点检测应及时丢弃旧阶段数据。"""
+    a, w = 1.0, 1.9
+
+    def spd(t):
+        if t < 4.0 or t >= 9.0:
+            return config.SMALL_SPEED
+        return a * math.sin(w * (t - 4.0)) + config.BIG_SPEED_SUM - a
+
+    tr = RuneTracker()
+    rng = np.random.default_rng(1)
+    ang, t, dt = 0.0, 0.0, 1 / 50
+    kinds = {}
+    while t < 13.0:
+        c = HUB + config.RUNE_RADIUS * (math.cos(ang) * U + math.sin(ang) * V) + rng.normal(0, 0.003, 3)
+        axes = np.stack([math.cos(ang) * U + math.sin(ang) * V, -math.sin(ang) * U + math.cos(ang) * V])
+        tr.update(t, c, N, axes)
+        kinds[round(t, 2)] = (tr.model.kind, tr.model.speed(t) if tr.model.kind != "unknown" else None)
+        ang += spd(t) * dt
+        t += dt
+    assert tr.change_points >= 2
+    # 大符阶段后段应为正弦模型，回到小符后段应为匀速且转速正确
+    assert kinds[8.5][0] == SINE, kinds[8.5]
+    k, s = kinds[12.5]
+    assert k == CONSTANT and abs(s - config.SMALL_SPEED) < 0.05, kinds[12.5]
+
+
 if __name__ == "__main__":
-    for f in (test_static, test_small, test_big):
+    for f in (test_static, test_small, test_big, test_stage_change):
         f()
         print(f.__name__, "OK")
     for name, fn, s in [("small", lambda t: config.SMALL_SPEED, -1.0),
